@@ -146,9 +146,16 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        // A previous make on this thread leaves its read and create times in the
+        // thread-local; this make starts with none, so a path that never reaches
+        // the host (left out, or a warming pass-over) cannot inherit them.
+        let _ = super::ledger::take_detail();
+        let began = std::time::Instant::now();
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
+            let detail = super::ledger::take_detail();
+            note_make(&self.key, began, super::ledger::Origin::LeftOut, &detail, false, false);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -243,11 +250,14 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
+            let detail = super::ledger::take_detail();
+            note_make(&self.key, began, super::ledger::Origin::PassedOver, &detail, false, false);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
             return;
         };
+        let published;
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -258,10 +268,23 @@ impl Pending {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
+            published = true;
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
+            published = false;
         }
+        // A make that reached here created the pipeline, from its blob or by
+        // compiling it; a warming pass-over returned above and was noted there.
+        let detail = super::ledger::take_detail();
+        note_make(
+            &self.key,
+            began,
+            super::ledger::origin_of(false, detail.found),
+            &detail,
+            self.made.get().is_some_and(|made| made.is_some()),
+            published,
+        );
         {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -904,6 +927,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    note_wait(&p.key, frame, waited, here);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -913,6 +937,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             let (from_blob, compiled) = super::blobs::in_play_counts();
             tracing::info!(
                 ms = waited.as_millis() as u64,
+                pipeline = %p.key,
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
@@ -1107,6 +1132,49 @@ fn bump(p: &Arc<Pending>) {
     }
 }
 
+/// Notes one make in the ledger, and says it when it took long enough to be a
+/// hitch. With the ledger off: one `OnceLock` read, and no output.
+fn note_make(
+    key: &str,
+    began: std::time::Instant,
+    origin: super::ledger::Origin,
+    detail: &super::ledger::Detail,
+    kept: bool,
+    published: bool,
+) {
+    if !super::ledger::enabled() {
+        return;
+    }
+    let ms = began.elapsed().as_millis() as u64;
+    super::ledger::record(|tid| {
+        super::ledger::Event::made(tid, crate::frame::current(), key, origin, detail, kept, published)
+    });
+    // The same threshold the existing per-wait line uses: a make under it is
+    // not a visible hitch, and saying every one would bury the long ones.
+    if ms >= 250 {
+        tracing::info!(
+            pipeline = key,
+            ?origin,
+            read_us = detail.read_us,
+            host_us = detail.host_us,
+            result = ?detail.result,
+            kept,
+            published,
+            ms,
+            "pipeline: a make took long enough to see"
+        );
+    }
+}
+
+/// Records a visible wait in microseconds and who actually made its pipeline.
+fn note_wait(key: &str, frame: u64, spent: Duration, made_here: bool) {
+    if super::ledger::enabled() && spent >= LONG_WAIT {
+        super::ledger::record(|tid| {
+            super::ledger::Event::waited(tid, frame, key, spent.as_micros() as u64, made_here)
+        });
+    }
+}
+
 /// A draw or dispatch keeps what it would write when its pipeline is still
 /// being made:
 ///
@@ -1208,7 +1276,8 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    let here = !p.computes() && claim(p);
+    if here {
         make_here(p);
     } else {
         bump(p);
@@ -1216,6 +1285,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    note_wait(&p.key, frame, whole, here);
     let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1801,13 +1871,16 @@ fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+        let started = Instant::now();
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        let here = !p.computes() && claim(p);
+        if here {
             make_here(p);
         } else {
             until_made(p, left);
         }
+        note_wait(&p.key, frame, started.elapsed(), here);
     });
 }
 
@@ -1817,7 +1890,9 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        let started = Instant::now();
         until_made(p, left);
+        note_wait(&p.key, frame, started.elapsed(), false);
     });
 }
 

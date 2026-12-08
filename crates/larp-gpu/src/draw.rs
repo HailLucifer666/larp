@@ -2560,6 +2560,7 @@ impl State {
                 v
             }
             _ => {
+                crate::pipeline::note_quad_fallback(self.pipeline as This);
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
                 p

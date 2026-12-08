@@ -593,6 +593,16 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Records a draw that had to use its whole base pipeline instead of the quad variant.
+pub(crate) fn note_quad_fallback(this: This) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(quad) = pipeline(this).quad.get() {
+        ledger::record(|tid| ledger::Event::quad_fallback(tid, crate::frame::current(), quad.key()));
+    }
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
@@ -950,6 +960,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod ledger;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
