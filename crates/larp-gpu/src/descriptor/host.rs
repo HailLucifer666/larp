@@ -572,10 +572,11 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Every title slot
+        // starts null instead (for sampler heaps, leave the linear fallback
+        // slots in `count..size` intact).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -593,14 +594,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -613,14 +617,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -633,6 +637,30 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// Number of initial slots `fill_null` should populate (`count..size` in a
+/// sampler heap holds the linear fallback samplers written during heap setup).
+#[inline]
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// Staging block size for `fill_null`, capped at 64K descriptors without
+/// over-allocating a 64K-slot CPU heap for smaller heaps (such as samplers).
+#[inline]
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
+}
+
+/// Lock-free read of the `is_buffer` atomic bitset (paired with `Release`
+/// updates under `self.buffers` in `note_buffer`).
+#[inline]
+fn is_buffer_slot_set(bits: &[std::sync::atomic::AtomicU64], index: u32) -> bool {
+    let word = (index as usize) >> 6;
+    let bit = 1u64 << (index & 63);
+    bits.get(word)
+        .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
 }
 
 /// A plain point sampler at `at`.
@@ -1310,6 +1338,12 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        if self.sampler {
+            return;
+        }
+        if crate::perf_flags::opt_view_mirror() && !is_buffer_slot_set(&self.is_buffer, index) {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1361,25 +1395,23 @@ impl HostHeap {
         let bit = 1u64 << (index & 63);
         if opt
             && stride.is_none()
-            && self
-                .is_buffer
-                .get(word)
-                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & bit == 0)
+            && !is_buffer_slot_set(&self.is_buffer, index)
         {
             return;
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
-            if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-            }
             buffers.insert(index);
+            if let Some(w) = self.is_buffer.get(word) {
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            }
             true
         } else {
+            let removed = buffers.remove(&index);
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
             }
-            buffers.remove(&index)
+            removed
         };
         if was {
             self.changed
@@ -5257,5 +5289,90 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
+        assert_eq!(null_fill_count(true, 128, 2048), 128);
+        assert_eq!(null_fill_count(true, 0, 2048), 0);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(2048), 2048);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    #[test]
+    fn is_buffer_slot_set_tracks_bitset_and_bounds() {
+        let bits: Vec<std::sync::atomic::AtomicU64> =
+            (0..4).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        assert!(!is_buffer_slot_set(&bits, 0));
+        assert!(!is_buffer_slot_set(&bits, 65));
+        assert!(!is_buffer_slot_set(&bits, 500));
+
+        bits[1].fetch_or(1u64 << 1, std::sync::atomic::Ordering::Release);
+        assert!(is_buffer_slot_set(&bits, 65));
+        assert!(!is_buffer_slot_set(&bits, 64));
+
+        bits[1].fetch_and(!(1u64 << 1), std::sync::atomic::Ordering::Release);
+        assert!(!is_buffer_slot_set(&bits, 65));
+    }
+
+    #[test]
+    #[ignore = "local CPU microbenchmark; run explicitly with --release"]
+    fn bench_buffer_slot_freed_bitset_vs_mutex() {
+        use std::sync::atomic::AtomicU64;
+        const SLOTS: usize = 65_536;
+        const OPS_PER_THREAD: usize = 200_000;
+        const THREADS: usize = 8;
+
+        let buffers = Mutex::new(std::collections::BTreeSet::<u32>::new());
+        let is_buffer: Vec<AtomicU64> = (0..SLOTS.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        {
+            let mut guard = buffers.lock().unwrap();
+            for s in (0..SLOTS as u32).step_by(16) {
+                guard.insert(s);
+                is_buffer[(s as usize) >> 6].fetch_or(1u64 << (s & 63), std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let run_bench = |use_bitset: bool| -> std::time::Duration {
+            let barrier = std::sync::Barrier::new(THREADS);
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for t in 0..THREADS {
+                    let b = &barrier;
+                    let bufs = &buffers;
+                    let bits = &is_buffer;
+                    scope.spawn(move || {
+                        b.wait();
+                        let mut hits = 0usize;
+                        for i in 0..OPS_PER_THREAD {
+                            // ~94% non-buffer slots (texture views freed), matching game heaps.
+                            let slot = (((i * 7 + t * 13) % (SLOTS - 1)) + 1) as u32;
+                            if use_bitset && !is_buffer_slot_set(bits, slot) {
+                                continue;
+                            }
+                            if bufs.lock().unwrap().contains(&slot) {
+                                hits += 1;
+                            }
+                        }
+                        std::hint::black_box(hits);
+                    });
+                }
+            });
+            started.elapsed()
+        };
+
+        let before = run_bench(false);
+        let after = run_bench(true);
+        println!(
+            "buffer_slot_freed 8-thread contention ({} ops): mutex_only={:.2}ms bitset_fastpath={:.2}ms ({:.1}x faster)",
+            THREADS * OPS_PER_THREAD,
+            before.as_secs_f64() * 1000.0,
+            after.as_secs_f64() * 1000.0,
+            before.as_secs_f64() / after.as_secs_f64().max(1e-9),
+        );
     }
 }
