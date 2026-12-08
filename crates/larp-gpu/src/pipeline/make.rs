@@ -841,6 +841,41 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// Who makes a pipeline a title thread waits for ([`wait_for`], [`wait`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaitOwner {
+    /// The waiting title thread claims it and has the driver compile it inline.
+    TitleThread,
+    /// The queue already holds it at the front (REQUESTED); a worker compiles
+    /// it and the title thread waits for the result.
+    Worker,
+}
+
+/// Whether the title thread waiting for `p` makes it itself.
+///
+/// Not when the loss is a draw's alone. A non-lasting graphics key's first use
+/// is a compile of seconds (measured on the v1.1.11 tree: `host_us` 1.1-5.9 s,
+/// a 6,484 ms wait, a 13,290 ms frame), and [`ready`] already put the pipeline
+/// at the front of the queue for a worker, so the frame waits only for the
+/// remainder instead of starting the compile itself. A lasting pipeline (a
+/// dispatch's results, the bake's skin; [`Pending::lasting`]) is still made
+/// here: the maintainer's cold runs stayed visibly wrong for minutes after
+/// such a drop, which is why [`waits_for_all`] exists.
+fn wait_owner(p: &Pending) -> WaitOwner {
+    if p.lasting() { WaitOwner::TitleThread } else { WaitOwner::Worker }
+}
+
+/// Claims `p` for this thread if [`wait_owner`] says this thread makes it;
+/// whether it did. A pipeline left to a worker is not claimed: the worker takes
+/// it from the queue ([`Queue::pop`]), and claiming it here would make the
+/// title thread compile it after all, which is the cost this avoids.
+fn claim_for_wait(p: &Pending) -> bool {
+    match wait_owner(p) {
+        WaitOwner::TitleThread => claim(p),
+        WaitOwner::Worker => false,
+    }
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -876,7 +911,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    // What this thread makes itself, and what it leaves to a worker: a
+    // non-lasting graphics key is claimed by no one here, so the worker the
+    // queue already holds it for does the compile ([`wait_owner`]).
+    let here = claim_for_wait(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
@@ -1802,8 +1840,10 @@ fn wait(p: &Pending, frame: u64) {
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        // one made here can take longer, and the frame's budget is spent then.
+        // A non-lasting one is left to the worker the queue holds it for,
+        // [`wait_owner`].)
+        if !p.computes() && claim_for_wait(p) {
             make_here(p);
         } else {
             until_made(p, left);
@@ -2676,6 +2716,39 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn a_non_lasting_graphics_wait_is_left_to_a_worker_and_a_lasting_one_is_made_here() {
+        // The measured collapse: a graphics key's first use, whose loss a draw
+        // survives, is a compile of seconds. The worker compiles it; the title
+        // thread waits for the worker's completion, not for its own compile.
+        assert_eq!(wait_owner(&pending("pixel", "a draw's pixel program")), WaitOwner::Worker);
+        // A lasting pipeline's loss would persist (a dispatch's results, the
+        // bake's skin), so the title thread still makes it rather than risk the
+        // drop the maintainer's cold runs showed.
+        assert_eq!(wait_owner(&pending("compute", "a compute program")), WaitOwner::TitleThread);
+    }
+
+    #[test]
+    fn a_non_lasting_graphics_wait_takes_no_work_and_a_lasting_one_takes_it() {
+        // The wiring, not only the policy: a wait for a graphics key whose
+        // draws this frame can lose must leave the pipeline in the queue for a
+        // worker. Claiming it here is what compiled seconds on the drawing
+        // thread and made the frame wait for its own compile from zero.
+        let graphics = pending("pixel", "a draw's pixel program");
+        graphics.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(!claim_for_wait(&graphics), "the drawing thread must not take a non-lasting compile");
+        assert_eq!(
+            graphics.queue_state.load(Ordering::Relaxed),
+            REQUESTED,
+            "the pipeline stays the worker's to take"
+        );
+
+        let compute = pending("compute", "a compute program");
+        compute.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(claim_for_wait(&compute), "a compute pipeline is still made by the waiting thread");
+        assert_eq!(compute.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
     #[test]
