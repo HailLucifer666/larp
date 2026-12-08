@@ -694,14 +694,23 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    // Before the warming pass-over below: a make that never creates still has
+    // a name on disk, and that is the file a purge of its key deletes.
+    super::ledger::note_blob(name);
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    // Pulled out of the match so the ledger can note what was found: the create
+    // below is either the blob's load or a compile, and the make that follows
+    // records which (with the ledger off: one `OnceLock` read, no clock).
+    let entry = store.map_or(Found::Absent, |store| read(store, name));
+    super::ledger::note_found(matches!(&entry, Found::Blob(_)));
+    let (found, replace) = match entry {
         Found::Blob(blob) => {
+            super::ledger::note_read(began.elapsed());
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -712,6 +721,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    super::ledger::note_host(driver, None);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -738,27 +748,34 @@ fn pipeline_in<T>(
                              counts line has them by code"
                         );
                     }
+                    // The create below compiles it: the ledger must not record
+                    // this make as having come from the blob it just refused.
+                    super::ledger::note_found(false);
                     (format!("its blob refused: {e}"), true)
                 }
             }
         }
         Found::Absent => {
             COUNTS.absent.fetch_add(1, Relaxed);
+            super::ledger::note_read(began.elapsed());
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
+            super::ledger::note_read(began.elapsed());
             ("its blob damaged".to_owned(), true)
         }
     };
     let created = Instant::now();
-    let pso = {
+    let made = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
+    super::ledger::note_host(driver, made.as_ref().err().map(|e| e.code().0));
+    let pso = made?;
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
