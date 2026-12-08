@@ -1802,6 +1802,53 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+#[cfg(test)]
+mod failed_read_tests {
+    use super::{destination, hand_out, issued, landed, read_into, reads_pending, record, release, with_mips, Destination, Kind, Range};
+
+    #[test]
+    fn failed_and_cancelled_pieces_finish_the_mip_change_once() {
+        let handle = hand_out(&Range {
+            kind: Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: 64,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let ptr = read_into(handle, 0, 64);
+        issued(handle);
+
+        let first = destination(ptr as usize, 32);
+        let last = destination(ptr as usize + 32, 32);
+        assert!(matches!(first, Destination::Buffer(_)));
+        assert!(matches!(last, Destination::Buffer(_)));
+
+        landed(first, false);
+        assert!(reads_pending(handle));
+        with_mips(|m| {
+            // The false landing must be seen. Without this the test passes on
+            // a `landed` that ignores `ok`, which is the failure it exists to
+            // catch.
+            let buffer = m.buffers.values().find(|b| b.handle == handle).expect("the buffer is held");
+            assert!(buffer.failed, "a failed piece must mark the buffer failed");
+            assert_eq!(record(m, handle).unwrap().changes.len(), 1);
+        });
+
+        landed(last, false);
+        assert!(!reads_pending(handle));
+        with_mips(|m| {
+            assert!(record(m, handle).unwrap().changes.is_empty());
+            assert!(!m.buffers.values().any(|b| b.handle == handle));
+        });
+
+        release(handle);
+    }
+}
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {

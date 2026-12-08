@@ -130,6 +130,7 @@ mod texture;
 mod titleviews;
 pub mod planes;
 mod stall;
+mod stall_fences;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
