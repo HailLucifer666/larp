@@ -208,10 +208,11 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
 }
 
 pub(crate) fn fence_event(fence: crate::stall_fences::Fence, value: u64, event: crate::stall_fences::Event) {
-    // Only a run that started the watcher can print the journal. Without
-    // this, a tool that uses larp-gpu without a frame pays one mutex per
-    // submit for a report nobody reads.
-    if WATCHING.load(Relaxed) && after_s() != 0 {
+    // Only a run that asked for the history keeps it: the note takes a
+    // process-wide lock on a submitter's thread, and the journal is opt-in
+    // (`LARP_STALL_FENCE_JOURNAL=1`, default off) so a normal run's
+    // submission path is unchanged.
+    if crate::stall_fences::records(WATCHING.load(Relaxed), after_s(), crate::stall_fences::detailed()) {
         crate::stall_fences::note(fence, value, coarse(), event);
     }
 }

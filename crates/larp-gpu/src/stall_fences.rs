@@ -28,7 +28,7 @@ struct Record {
 
 impl Fence {
     pub(crate) const fn host(queue: usize) -> Self {
-        if queue == 0 { Self::Graphics } else { Self::Compute }
+        if queue == crate::queues::GRAPHICS { Self::Graphics } else { Self::Compute }
     }
 
     fn name(self) -> &'static str {
@@ -41,10 +41,35 @@ impl Fence {
 }
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const CAPACITY: usize = 256;
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal::new());
+
+/// `LARP_STALL_FENCE_JOURNAL=1`: keep the per-fence submission history the
+/// stall report prints. Off unless asked: each note takes one process-wide
+/// lock on a submitter's thread, and a crash-report aid must not add
+/// unmeasured work to every run (the review on #4093).
+static DETAILED: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn detailed() -> bool {
+    *DETAILED.get_or_init(|| parse_detailed(std::env::var("LARP_STALL_FENCE_JOURNAL").ok().as_deref()))
+}
+
+/// The value of `LARP_STALL_FENCE_JOURNAL`: on for `1`, `on`, `true` or
+/// `yes`, case and surrounding whitespace ignored, like the other opt-in
+/// switches. Anything else, unset and empty included, leaves it off.
+fn parse_detailed(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether `stall::fence_event` should record a note: the watcher must be
+/// running, its interval non-zero, and the journal asked for. All three are
+/// checked so a tool that uses larp-gpu without frames (or a default run)
+/// pays no journal lock for a report nobody reads.
+pub(crate) fn records(watching: bool, every_s: u64, detailed: bool) -> bool {
+    watching && every_s != 0 && detailed
+}
 
 /// The fences the report prints, in the order `host::stall_fence_report`
 /// samples them: graphics, compute, copy.
@@ -80,6 +105,9 @@ pub(crate) fn note(fence: Fence, value: u64, at_ms: u64, event: Event) {
 }
 
 pub(crate) fn report(completed: [Option<u64>; 3]) -> Vec<String> {
+    if !detailed() {
+        return vec![off_report(completed)];
+    }
     let (records, overwritten) = {
         let journal = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
         (journal.records.clone(), journal.overwritten)
@@ -92,6 +120,20 @@ pub(crate) fn report(completed: [Option<u64>; 3]) -> Vec<String> {
             describe(fence, completed[n], &records, overwritten[n])
         })
         .collect()
+}
+
+/// The stall line when the history was not kept: name the switch and print
+/// the live sample, so the line cannot read as "nothing was submitted".
+fn off_report(completed: [Option<u64>; 3]) -> String {
+    let values: Vec<String> = FENCES
+        .into_iter()
+        .zip(completed)
+        .map(|(fence, done)| format!("{}={}", fence.name(), value_text(done)))
+        .collect();
+    format!(
+        "fence journal: off (no submission history; set LARP_STALL_FENCE_JOURNAL=1 to record it); completed {}",
+        values.join(" ")
+    )
 }
 
 fn value_text(value: Option<u64>) -> String {
@@ -109,11 +151,11 @@ fn describe(fence: Fence, completed: Option<u64>, records: &[Record], overwritte
     if let Some(done) = completed {
         describe_progress(&mut line, records, done, requested, submitted);
     }
-    describe_waits(&mut line, records);
+    describe_waits(&mut line, records, overwritten);
     line
 }
 
-fn describe_waits(line: &mut String, records: &[Record]) {
+fn describe_waits(line: &mut String, records: &[Record], overwritten: u64) {
     use std::fmt::Write;
 
     let mut returned = std::collections::HashSet::new();
@@ -121,7 +163,9 @@ fn describe_waits(line: &mut String, records: &[Record]) {
     for record in records.iter().rev() {
         match record.event {
             Event::WaitEntered { id, consumer } if !returned.contains(&id) => {
-                let _ = write!(line, "; {consumer} awaited={} entered at {}ms (no return recorded)", record.value, record.at_ms);
+                // An exit record the ring overwrote is not a wait without one.
+                let _ = write!(line, "; {consumer} awaited={} entered at {}ms (no return {})", record.value, record.at_ms,
+                    if overwritten == 0 { "recorded" } else { "in the retained history" });
             }
             Event::WaitExited { id, consumer, elapsed_ms } => {
                 returned.insert(id);
@@ -263,5 +307,53 @@ mod tests {
         assert!(line.contains("first unfinished submission=unknown"), "{line}");
         assert!(line.contains("oldest retained unfinished=8"), "{line}");
         assert!(describe(Fence::Copy, None, &records, 0).contains("completed=unavailable"));
+    }
+
+    #[test]
+    fn the_journal_is_off_unless_asked() {
+        assert!(!parse_detailed(None), "unset must keep the journal off");
+        assert!(!parse_detailed(Some("")), "empty must keep it off");
+        assert!(!parse_detailed(Some("0")));
+        assert!(!parse_detailed(Some(" 0 ")), "cmd keeps the space in `set X=0 && ...`");
+        assert!(!parse_detailed(Some("2")), "only the on words turn it on");
+        assert!(parse_detailed(Some("1")));
+        assert!(parse_detailed(Some(" on ")));
+        assert!(parse_detailed(Some("TRUE")));
+        assert!(parse_detailed(Some("yes")));
+    }
+
+    #[test]
+    fn a_note_needs_the_watcher_the_interval_and_the_switch() {
+        assert!(records(true, 20, true));
+        assert!(!records(false, 20, true), "no watcher, no record");
+        assert!(!records(true, 0, true), "LARP_STALL_S=0 turns both off");
+        assert!(!records(true, 20, false), "the default keeps the submission path unchanged");
+    }
+
+    #[test]
+    fn the_off_report_names_the_switch_and_the_live_sample() {
+        let line = off_report([Some(1234), None, Some(118)]);
+        assert!(line.contains("fence journal: off"), "{line}");
+        assert!(line.contains("LARP_STALL_FENCE_JOURNAL=1"), "{line}");
+        assert!(line.contains("graphics=1234"), "{line}");
+        assert!(line.contains("compute=unavailable"), "{line}");
+        assert!(line.contains("copy=118"), "{line}");
+    }
+
+    #[test]
+    fn a_lost_exit_record_is_not_read_as_no_return() {
+        let records = [copy(8, 1, Event::WaitEntered { id: 1, consumer: "the relay" })];
+        let overwritten = describe(Fence::Copy, Some(7), &records, 2);
+        assert!(overwritten.contains("no return in the retained history"), "{overwritten}");
+        assert!(!overwritten.contains("no return recorded"), "{overwritten}");
+        let exact = describe(Fence::Copy, Some(7), &records, 0);
+        assert!(exact.contains("no return recorded"), "{exact}");
+    }
+
+    #[test]
+    fn the_host_fence_follows_the_queue_constants() {
+        assert_eq!(Fence::host(crate::queues::GRAPHICS), Fence::Graphics);
+        assert_eq!(Fence::host(crate::queues::COMPUTE), Fence::Compute);
+        assert_ne!(Fence::host(crate::queues::GRAPHICS), Fence::host(crate::queues::COMPUTE));
     }
 }

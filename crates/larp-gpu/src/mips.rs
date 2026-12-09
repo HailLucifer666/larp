@@ -1807,8 +1807,10 @@ mod kept_cap_tests {
 mod failed_read_tests {
     use super::{destination, hand_out, issued, landed, read_into, reads_pending, record, release, with_mips, Destination, Kind, Range};
 
+    // A cancelled read arrives as `ok == false`, the same signal as a failure;
+    // this pins the failed landing's bookkeeping, which both share.
     #[test]
-    fn failed_and_cancelled_pieces_finish_the_mip_change_once() {
+    fn failed_or_cancelled_landings_finish_the_mip_change_once() {
         let handle = hand_out(&Range {
             kind: Kind::Whole,
             texinfo: 0x1000,
